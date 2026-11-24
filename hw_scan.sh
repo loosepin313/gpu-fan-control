@@ -56,7 +56,7 @@ for h in /sys/class/hwmon/hwmon*; do
       [ -n "$pwm" ] && echo "       GpuFanDemand: ${pwm}/255"
       echo
       ;;
-    it8628|it87*|nct677*|w8362*)
+    it86*|it87*|it88*|nct677*|nct67*|w8362*|f7188*)
       echo "[I/O]  $h  ($name)"
       i=1
       while [ $i -le 10 ]; do

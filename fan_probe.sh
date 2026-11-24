@@ -90,6 +90,41 @@ tachs() {
     done
 }
 
+# One raw value per line, in TACHES order, for delta comparison.
+sample() {
+    local v
+    for f in "${TACHES[@]}"; do
+        v=$(cat "$f" 2>/dev/null)
+        echo "${v:-0}"
+    done
+}
+
+# Render a captured sample the way tachs() renders live readings.
+fmt() {
+    local -a v
+    mapfile -t v <<<"$1"
+    local i
+    for i in "${!TACHES[@]}"; do
+        printf "%s=%-5s " "$(basename "${TACHES[i]}" _input)" "${v[i]:-?}"
+    done
+}
+
+# Largest RPM change across all tach inputs between two samples. Tach
+# readings wobble by tens of RPM on their own, so comparing the printed
+# strings marks dead headers as RESPONSIVE.
+delta_max() {
+    local -a x y
+    mapfile -t x <<<"$1"
+    mapfile -t y <<<"$2"
+    local i best=0 d
+    for i in "${!x[@]}"; do
+        d=$(( x[i] - ${y[i]:-0} ))
+        (( d < 0 )) && d=$(( -d ))
+        (( d > best )) && best=$d
+    done
+    echo "$best"
+}
+
 # CPU temperature guard: if we accidentally grab the CPU fan channel we want to
 # notice fast. k10temp/zenpower is AMD; CPUTIN/SYSIN is the Super I/O's own probe.
 cpu_temp() {
@@ -112,6 +147,11 @@ cpu_temp() {
 
 CPU_LIMIT=${CPU_LIMIT:-75}
 
+# Minimum tach swing that counts as real control. Measured tach wobble on a
+# channel with nothing plugged in was ~6 RPM; a fan under PWM control moves
+# thousands.
+MIN_DELTA=${MIN_DELTA:-100}
+
 # --- restore everything on exit --------------------------------------------
 declare -A SAVE_EN SAVE_PWM
 restore() {
@@ -132,9 +172,14 @@ echo
 
 RESPONSIVE=()
 for f in "$H"/pwm*; do
-    case "$f" in *_enable|*_period|*_temp|*_auto_temp*) continue ;; esac
+    b=$(basename "$f")
+    # Only bare pwmN files. Chips with hardware fan control (it8655/it8665,
+    # it87 family) also expose pwmN_freq, pwmN_auto_slope, pwmN_auto_point*_temp
+    # and friends; treating those as channels writes junk back to read-only
+    # attributes and produces bogus "channel 2_auto_slope" headings.
+    [[ "$b" =~ ^pwm[0-9]+$ ]] || continue
     [ -f "$f" ] || continue
-    ch=$(basename "$f" | sed 's/^pwm//')
+    ch="${b#pwm}"
 
     SAVE_EN[$ch]=$(cat "$H/pwm${ch}_enable" 2>/dev/null)
     SAVE_PWM[$ch]=$(cat "$f" 2>/dev/null)
@@ -146,28 +191,33 @@ for f in "$H"/pwm*; do
         continue
     fi
     echo 1 > "$H/pwm${ch}_enable"
-
-    before=$(tachs)
+    # Let the fan settle in manual mode before sampling. Switching a hardware
+    # controlled channel from auto (enable=2) to manual changes the duty - and
+    # therefore the RPM - on its own; sampling immediately makes a dead or
+    # unrelated channel look responsive.
+    sleep 3
     echo 255 > "$f"; sleep 4
-    up=$(tachs)
+    up=$(sample)
     if [ "$DO_ZERO" -eq 1 ]; then
         echo 0 > "$f"; sleep 4
-        down=$(tachs)
-        echo "    pwm=255 -> $up"
-        echo "    pwm=0   -> $down"
-        if [ "$up" != "$down" ]; then
-            echo "    ==> RESPONSIVE: channel $ch controls a fan"
+        down=$(sample)
+        echo "    pwm=255 -> $(fmt "$up")"
+        echo "    pwm=0   -> $(fmt "$down")"
+        d=$(delta_max "$up" "$down")
+        if [ "$d" -ge "$MIN_DELTA" ]; then
+            echo "    ==> RESPONSIVE: channel $ch controls a fan (max tach swing ${d} RPM)"
             RESPONSIVE+=("$ch")
         else
-            echo "    no tach change - dead header or hardware-controlled"
+            echo "    no meaningful tach change (max swing ${d} RPM < ${MIN_DELTA}) - dead header or hardware-controlled"
         fi
     else
-        echo "    pwm=255 -> $up"
-        if [ "$up" != "$before" ]; then
-            echo "    ==> RESPONSIVE: channel $ch controls a fan"
+        echo "    pwm=255 -> $(fmt "$up")"
+        d=$(delta_max "$up" "$(sample)")
+        if [ "$d" -ge "$MIN_DELTA" ]; then
+            echo "    ==> RESPONSIVE: channel $ch controls a fan (max tach swing ${d} RPM)"
             RESPONSIVE+=("$ch")
         else
-            echo "    no tach change"
+            echo "    no meaningful tach change (max swing ${d} RPM < ${MIN_DELTA})"
         fi
     fi
 
